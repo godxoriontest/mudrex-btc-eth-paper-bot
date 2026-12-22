@@ -24,8 +24,8 @@ DEFAULT_STATE = {
     "error_state": {}, "starting_equity": 8000.0,
 }
 
-st.set_page_config(page_title="Mudrex Paper Bot V5", page_icon="📈", layout="wide")
-st.title("All-in-One BTC/ETH + New Futures Momentum Paper Bot V5")
+st.set_page_config(page_title="Mudrex Paper Bot V7", page_icon="📈", layout="wide")
+st.title("All-in-One BTC/ETH + New Futures Momentum Paper Bot V7")
 st.caption("PAPER SIMULATION ONLY • Read-only Mudrex futures discovery • New-coin momentum paper simulation • No real orders")
 
 
@@ -336,7 +336,7 @@ with st.sidebar:
     inr_per_usdt = st.number_input("Indicative INR per USDT", 50.0, 150.0, 90.0, 0.5)
     risk_pct = st.slider("Risk per trade (%)", 0.1, 1.0, 0.5, 0.1)
     daily_loss_pct = st.slider("Daily loss stop (%)", 0.5, 3.0, 1.0, 0.5)
-    max_trades_day = st.selectbox("Maximum entries per day", [1, 2, 3], index=1)
+    max_trades_day = st.selectbox("Maximum entries per day", [1, 2, 3, 5, 10], index=4, help="Maximum simulated entries allowed per IST day. A valid signal and daily loss limit are still required.")
     stop_pct = st.slider("Stop distance (%)", 0.2, 1.5, 0.5, 0.1)
     reward_risk = st.slider("Target reward:risk", 1.0, 3.0, 2.0, 0.5)
     fee_pct = st.number_input("Estimated fee per side (%)", 0.0, 0.5, 0.06, 0.01)
