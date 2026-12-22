@@ -1,30 +1,24 @@
-# Mudrex BTC/ETH Paper Trading Dashboard
+# Mudrex BTC/ETH Automatic Paper Trading Bot (v2)
 
-This is a **paper-trading prototype only**. It does not ask for a Mudrex API key and does not place real orders.
+Paper simulator only. It uses Mudrex public candle data and never places real orders.
 
-## Run locally
-1. Install Python 3.10+.
-2. In this folder run:
-   `pip install -r requirements.txt`
-3. Run:
-   `streamlit run app.py`
-4. Open the local URL shown by Streamlit.
+## Deploy
+- Replace `app.py` and `requirements.txt` in the GitHub repository with these versions.
+- Streamlit Community Cloud should rebuild automatically.
+- Open the app and keep the browser tab open for the 60-second auto-refresh loop.
 
-## Deploy free with Streamlit Community Cloud
-1. Create a GitHub repository and upload `app.py` and `requirements.txt`.
-2. Sign in to Streamlit Community Cloud and deploy the repository, selecting `app.py`.
-3. Open the app URL on your Android phone.
-
-## What it does
-- Fetches public 5-minute BTC/USDT and ETH/USDT candles from Mudrex.
-- Calculates EMA 9, EMA 21 and RSI 14.
-- Displays a simple crossover signal.
-- Lets you manually apply a simulated paper entry/exit in the browser session.
+## Strategy
+- BTC/USDT and ETH/USDT, 5-minute completed candles.
+- Long entry: EMA 9 crosses above EMA 21 and RSI is 50–70.
+- Exit: stop-loss, take-profit, or EMA 9 crosses below EMA 21.
+- One open position total, long-only.
+- Default risk 0.5% of starting paper equity; daily realized loss stop 1%; max 2 entries/day.
+- Estimated fees, slippage and INR/USDT conversion are configurable approximations.
 
 ## Important limitations
-- No live order execution, no API key, no wallet access.
-- This is not a proven profitable strategy.
-- Paper trade state is kept only in the app session and may reset after reload/restart.
-- The prototype does not accurately model exchange fees, funding, spread, slippage, margin, liquidation, or INR conversion.
-- Do not connect it to live trading without extensive independent testing and a separate risk review.
-- Mudrex public API documentation: https://docs.trade.mudrex.com/reference/gethistoricalklines
+- No API key, no authenticated calls, and no real orders.
+- Auto-refresh is browser-session based; it is not a reliable always-on server process.
+- Streamlit session state is in-memory and can reset after app restart/sleep. Trade history is downloadable but not durably stored.
+- Candle OHLC cannot show whether stop or target was hit first; if both are touched in one candle, the simulator assumes stop first.
+- This is not a validated or profitable strategy. It does not model funding, liquidation, exchange execution, outages or exact fees.
+- Never use this version for live trading.
