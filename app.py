@@ -34,17 +34,51 @@ def fetch_candles(symbol):
     r = requests.get(BASE, params=params, timeout=20)
     r.raise_for_status()
     payload = r.json()
-    # Mudrex docs: response is keyed by lowercase symbol; tolerate common wrappers.
-    data = payload.get(symbol.lower()) or payload.get(SYMBOLS[symbol].lower())
-    if data is None and isinstance(payload, dict):
-        for v in payload.values():
-            if isinstance(v, list):
-                data = v
-                break
-    if isinstance(data, dict):
-        data = data.get("klines") or data.get("data") or data.get("candles")
-    if not isinstance(data, list) or not data:
-        raise ValueError(f"No candle array found in response for {symbol}. API response shape may have changed.")
+
+    # Mudrex documents lowercase response keys, but wrappers may vary.
+    # Accept direct symbol keys, nested data/result wrappers, and raw candle lists.
+    wanted_keys = {
+        SYMBOLS[symbol].lower(),   # e.g. "btc/usdt"
+        symbol.lower(),            # e.g. "btcusdt"
+    }
+
+    def find_candle_list(obj):
+        if isinstance(obj, list):
+            if not obj:
+                return None
+            first = obj[0]
+            if isinstance(first, (list, tuple)) and len(first) >= 6:
+                return obj
+            if isinstance(first, dict) and any(k in first for k in ("open", "o")):
+                return obj
+            for item in obj:
+                found = find_candle_list(item)
+                if found is not None:
+                    return found
+        elif isinstance(obj, dict):
+            for key in wanted_keys:
+                if key in obj:
+                    found = find_candle_list(obj[key])
+                    if found is not None:
+                        return found
+            for key in ("data", "result", "klines", "candles", "prices"):
+                if key in obj:
+                    found = find_candle_list(obj[key])
+                    if found is not None:
+                        return found
+            for value in obj.values():
+                found = find_candle_list(value)
+                if found is not None:
+                    return found
+        return None
+
+    data = find_candle_list(payload)
+    if data is None:
+        raise ValueError(
+            f"No candle array found for {symbol}. HTTP {r.status_code}; "
+            f"response keys: {list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__}. "
+            "Check Mudrex market-data API response or symbol availability."
+        )
     rows = []
     for item in data:
         if isinstance(item, dict):
