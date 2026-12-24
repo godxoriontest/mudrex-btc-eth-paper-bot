@@ -21,14 +21,14 @@ INTERVAL = "5t"
 CANDLE_MINUTES = 5
 IST = ZoneInfo("Asia/Kolkata")
 DEFAULT_STATE = {
-    "position": None, "trades": [], "last_processed": {}, "initialized": False,
+    "positions": {}, "position": None, "trades": [], "last_processed": {}, "initialized": False,
     "day": datetime.now(IST).date().isoformat(), "daily_realized_inr": 0.0,
     "daily_trade_count": 0, "events": [], "last_decisions": {}, "last_success_utc": None,
     "error_state": {}, "starting_equity": 8000.0,
 }
 
-st.set_page_config(page_title="Mudrex All-Coins + Web3 Paper Bot V12", page_icon="📈", layout="wide")
-st.title("Mudrex All-Coins + Web3 Fast Paper Bot V12")
+st.set_page_config(page_title="Mudrex All-Coins + Web3 Multi-Position Paper Bot V13", page_icon="📈", layout="wide")
+st.title("Mudrex All-Coins + Web3 Multi-Position Paper Bot V13")
 st.caption("PAPER SIMULATION ONLY • Cached market data • Parallel shortlisted coin scans • Read-only Mudrex futures discovery • New-coin momentum paper simulation • No real orders")
 
 
@@ -49,6 +49,13 @@ def load_state():
             loaded = json.loads(row[0])
             state = DEFAULT_STATE.copy()
             state.update(loaded)
+            # Backward compatibility with V12's single-position schema.
+            if not isinstance(state.get("positions"), dict):
+                state["positions"] = {}
+            legacy = state.get("position")
+            if legacy and legacy.get("symbol"):
+                state["positions"][legacy["symbol"]] = legacy
+            state["position"] = None
             return state, True, None
         return DEFAULT_STATE.copy(), False, None
     except Exception as exc:
@@ -357,7 +364,8 @@ with st.sidebar:
     inr_per_usdt = st.number_input("Indicative INR per USDT", 50.0, 150.0, 90.0, 0.5)
     risk_pct = st.slider("Risk per trade (%)", 0.1, 2.0, 2.0, 0.1)
     daily_loss_pct = st.slider("Daily loss stop (%)", 0.5, 5.0, 5.0, 0.5)
-    max_trades_day = st.selectbox("Maximum entries per day", [10, 25, 50, 100, 150], index=4, help="Maximum simulated entries allowed per IST day. A valid signal and daily loss limit are still required.")
+    max_trades_day = st.selectbox("Maximum entries per day", [10, 25, 50, 100, 150], index=4, help="Maximum simulated entries allowed per IST day.")
+    max_open_positions = st.slider("Maximum simultaneous paper positions", 1, 10, 10, 1)
     stop_pct = st.slider("Stop distance (%)", 0.2, 1.5, 0.5, 0.1)
     reward_risk = st.slider("Target reward:risk", 1.0, 3.0, 2.0, 0.5)
     fee_pct = st.number_input("Estimated fee per side (%)", 0.0, 0.5, 0.06, 0.01)
@@ -698,9 +706,10 @@ def run_1000_strategy_lab(frames, starting_equity, inr_per_usdt, risk_pct,
     output.sort(key=lambda r: (r["test_net_pnl_inr"], r["test_profit_factor"]), reverse=True)
     return output, skipped, training_output
 
-def close_position(price, reason, candle_id):
-    pos = state["position"]
-    if not pos: return
+def close_position(symbol, price, reason, candle_id):
+    pos = state.setdefault("positions", {}).get(symbol)
+    if not pos:
+        return
     fill = float(price) * (1 - slippage_pct / 100)
     gross = (fill - pos["entry_fill"]) * pos["qty"]
     exit_fee = fill * pos["qty"] * fee_pct / 100
@@ -708,43 +717,55 @@ def close_position(price, reason, candle_id):
     net_inr = net_usdt * inr_per_usdt
     state["daily_realized_inr"] += net_inr
     state["trades"].append({"entry_time_utc": pos["entry_time"], "exit_time_utc": candle_id,
-        "symbol": pos["symbol"], "side": "LONG", "entry_fill": round(pos["entry_fill"], 6),
+        "symbol": symbol, "side": "LONG", "entry_fill": round(pos["entry_fill"], 6),
         "exit_fill": round(fill, 6), "quantity": round(pos["qty"], 8), "reason": reason,
         "net_pnl_usdt": round(net_usdt, 6), "net_pnl_inr_est": round(net_inr, 2)})
-    event(f"{pos['symbol']} paper exit ({reason}); estimated net P&L ₹{net_inr:,.2f}")
-    state["position"] = None
+    event(f"{symbol} paper exit ({reason}); estimated net P&L ₹{net_inr:,.2f}")
+    del state["positions"][symbol]
 
 
 def process_candle(symbol, frame, signal_override=None, stop_distance_pct=None, risk_override=None):
     candle = frame.iloc[-1]
     candle_id = str(candle.time)
-    if state["last_processed"].get(symbol) == candle_id: return
+    if state["last_processed"].get(symbol) == candle_id:
+        return
     state["last_processed"][symbol] = candle_id
     sig = signal_override if signal_override is not None else signal_for(frame)
-    state["last_decisions"][symbol] = {"candle": candle_id, "signal": sig, "close": float(candle.close), "rsi": float(candle.rsi)}
-    pos = state["position"]
-    if pos and pos["symbol"] == symbol:
-        if float(candle.low) <= pos["stop"]: close_position(pos["stop"], "STOP", candle_id)
-        elif float(candle.high) >= pos["target"]: close_position(pos["target"], "TARGET", candle_id)
-        elif sig == "EXIT": close_position(float(candle.close), "EMA EXIT", candle_id)
+    state.setdefault("last_decisions", {})[symbol] = {
+        "candle": candle_id, "signal": sig, "close": float(candle.close), "rsi": float(candle.rsi)
+    }
+    pos = state.setdefault("positions", {}).get(symbol)
+    if pos:
+        if float(candle.low) <= pos["stop"]:
+            close_position(symbol, pos["stop"], "STOP", candle_id)
+        elif float(candle.high) >= pos["target"]:
+            close_position(symbol, pos["target"], "TARGET", candle_id)
+        elif sig == "EXIT":
+            close_position(symbol, float(candle.close), "EMA EXIT", candle_id)
         return
-    if state["position"] is not None: return
+
     daily_limit = starting_equity * daily_loss_pct / 100
-    if state["daily_realized_inr"] <= -daily_limit or state["daily_trade_count"] >= max_trades_day or sig != "LONG": return
+    # Combined realized loss guard; open-position risk is bounded by the portfolio cap below.
+    if state["daily_realized_inr"] <= -daily_limit or state["daily_trade_count"] >= max_trades_day or sig != "LONG":
+        return
+    if len(state["positions"]) >= max_open_positions:
+        return
     raw = float(candle.close)
     entry = raw * (1 + slippage_pct / 100)
     applied_stop_pct = float(stop_distance_pct if stop_distance_pct is not None else stop_pct)
     applied_risk_pct = float(risk_override if risk_override is not None else risk_pct)
+    # Divide risk budget across allowed concurrent positions to cap aggregate planned stop risk.
+    risk_inr = starting_equity * applied_risk_pct / 100 / max_open_positions
+    risk_usdt = risk_inr / inr_per_usdt
     stop = raw * (1 - applied_stop_pct / 100)
     target = raw + (raw - stop) * reward_risk
-    risk_inr = starting_equity * applied_risk_pct / 100
-    risk_usdt = risk_inr / inr_per_usdt
     unit_risk = (entry - stop) + (entry + stop) * fee_pct / 100
     qty = risk_usdt / unit_risk if unit_risk > 0 else 0
-    if qty <= 0: return
+    if qty <= 0:
+        return
     entry_fee = entry * qty * fee_pct / 100
-    state["position"] = {"symbol": symbol, "entry_time": candle_id, "entry_fill": entry, "qty": qty,
-                         "stop": stop, "target": target, "entry_fee": entry_fee}
+    state["positions"][symbol] = {"symbol": symbol, "entry_time": candle_id, "entry_fill": entry,
+        "qty": qty, "stop": stop, "target": target, "entry_fee": entry_fee}
     state["daily_trade_count"] += 1
     event(f"{symbol} paper LONG opened at {entry:,.4f}; stop {stop:,.4f}; target {target:,.4f}")
 
@@ -782,21 +803,28 @@ if errors:
 st.success("Saved paper state loaded from SQLite." if had_saved_state else "New paper account state initialized.")
 st.info("Automatic paper mode only. No real orders are sent. Decisions use completed 5-minute candles.")
 
-pos = state["position"]
+pos = None
 cols = st.columns(4)
 cols[0].metric("Paper starting equity", f"₹{starting_equity:,.2f}")
 cols[1].metric("Today's realized P&L", f"₹{state['daily_realized_inr']:,.2f}")
 cols[2].metric("Entries today", f"{state['daily_trade_count']}/{max_trades_day}")
 cols[3].metric("Completed trades saved", str(len(state["trades"])))
 
-st.subheader("Open paper position")
-if pos:
-    latest = float(market[pos["symbol"]].iloc[-1].close) if pos["symbol"] in market else pos["entry_fill"]
+st.subheader("Open paper positions")
+open_rows = []
+total_unreal = 0.0
+for sym, pos in state.get("positions", {}).items():
+    latest = float(market[sym].iloc[-1].close) if sym in market else pos["entry_fill"]
     mark = latest * (1 - slippage_pct / 100)
     unreal = ((mark - pos["entry_fill"]) * pos["qty"] - pos["entry_fee"] - mark * pos["qty"] * fee_pct / 100) * inr_per_usdt
-    st.write(f"**{pos['symbol']} LONG** · Entry {pos['entry_fill']:,.4f} · Stop {pos['stop']:,.4f} · Target {pos['target']:,.4f}")
-    st.metric("Estimated unrealized P&L", f"₹{unreal:,.2f}")
-else: st.write("No open paper position.")
+    total_unreal += unreal
+    open_rows.append({"symbol": sym, "side": "LONG", "entry": pos["entry_fill"], "mark": latest,
+        "stop": pos["stop"], "target": pos["target"], "unrealized_P&L_INR": round(unreal, 2)})
+if open_rows:
+    st.metric("Combined estimated unrealized P&L", f"₹{total_unreal:,.2f}")
+    st.dataframe(pd.DataFrame(open_rows), use_container_width=True, hide_index=True)
+else:
+    st.write("No open paper positions.")
 
 st.subheader("Market and strategy diagnostics")
 for sym in SYMBOLS:
@@ -855,19 +883,24 @@ if scanner_rows:
         scan_candidates.append((symbol, change_value, item))
 
 # Always include an open dynamic position so its simulated stop/target can still be evaluated.
-open_symbol = (state.get("position") or {}).get("symbol")
-if open_symbol and open_symbol not in SYMBOLS and open_symbol.endswith("USDT"):
-    if all(x[0] != open_symbol for x in scan_candidates):
-        scan_candidates.insert(0, (open_symbol, None, {"symbol": open_symbol, "name": "Open paper position"}))
+open_symbols = set(state.get("positions", {}).keys())
+for open_symbol in sorted(open_symbols):
+    if open_symbol not in SYMBOLS and open_symbol.endswith("USDT"):
+        if all(x[0] != open_symbol for x in scan_candidates):
+            scan_candidates.insert(0, (open_symbol, None, {"symbol": open_symbol, "name": "Open paper position"}))
 
 # Prioritize the currently open position so stop/target monitoring cannot be crowded out.
 # Then prioritize newly observed contracts, followed by API-provided 24h gain.
-scan_candidates.sort(key=lambda x: (0 if x[0] == open_symbol else 1, x[0] not in new_symbols,
+scan_candidates.sort(key=lambda x: (0 if x[0] in open_symbols else 1, x[0] not in new_symbols,
                                     -(x[1] if x[1] is not None else -999)))
 scan_candidates = scan_candidates[:20]  # bounded candle requests; universe discovery remains all listed contracts
 # Fetch shortlisted symbols concurrently, then update persistent state sequentially.
 # This avoids 8 serial network waits while keeping trade-state mutations deterministic.
 scan_symbols = [item[0] for item in scan_candidates]
+st.subheader("Live scan monitor")
+st.caption(f"Universe discovered: {len(scanner_rows or [])} contracts · Candle checks this refresh: {len(scan_symbols)} · Parallel workers: up to 8 · Auto-refresh: 60 seconds")
+scan_progress = st.progress(0, text="Preparing coin scan...")
+scan_status = st.empty()
 fetched_frames = {}
 fetch_errors = {}
 if scan_symbols:
@@ -880,25 +913,27 @@ if scan_symbols:
             except Exception as exc:
                 fetch_errors[symbol] = str(exc)
 
-for symbol, change_value, meta in scan_candidates:
+for scan_index, (symbol, change_value, meta) in enumerate(scan_candidates, start=1):
+    scan_status.write(f"Checking {scan_index}/{len(scan_candidates)}: **{symbol}**")
+    scan_progress.progress(scan_index / max(1, len(scan_candidates)), text=f"Scanned {scan_index}/{len(scan_candidates)} candidates")
     try:
         if symbol in fetch_errors:
             raise RuntimeError(fetch_errors[symbol])
         frame = fetched_frames[symbol]
         pump = pump_momentum_check(frame)
         candle_id = str(frame.iloc[-1].time)
-        existing = state.get("position")
-        is_open_symbol = bool(existing and existing.get("symbol") == symbol)
+        existing = state.setdefault("positions", {}).get(symbol)
+        is_open_symbol = existing is not None
         if is_open_symbol:
             # Use normal EMA bearish cross to exit, while stop/target remain primary exits.
             process_candle(symbol, frame, signal_override=signal_for(frame), stop_distance_pct=1.5, risk_override=0.25)
-        elif state.get("position") is None:
+        elif len(state.setdefault("positions", {})) < max_open_positions:
             process_candle(symbol, frame, signal_override=("LONG" if pump["signal"] == "PAPER LONG" else "WAIT"),
                            stop_distance_pct=1.5, risk_override=0.25)
         else:
             # Mark the candle processed without opening a second simultaneous position.
             state.setdefault("last_processed", {})[symbol] = candle_id
-            state.setdefault("last_decisions", {})[symbol] = {"candle": candle_id, "signal": "WAIT - one open position limit",
+            state.setdefault("last_decisions", {})[symbol] = {"candle": candle_id, "signal": "WAIT - max open positions reached",
                 "close": float(frame.iloc[-1].close), "rsi": float(frame.iloc[-1].rsi)}
         # Preserve scanner diagnostics alongside the core strategy decision.
         state.setdefault("last_decisions", {}).setdefault(symbol, {})
@@ -912,14 +947,16 @@ for symbol, change_value, meta in scan_candidates:
     except Exception as exc:
         pump_rows.append({"symbol": symbol, "newly_observed": symbol in new_symbols, "paper_signal": "DATA UNAVAILABLE", "reason": str(exc)[:180]})
 
+scan_status.success(f"Scan pass complete: {len(pump_rows)} candidate results.")
+scan_progress.progress(1.0, text="Scan pass complete")
 save_state(state)
 if pump_rows:
     st.dataframe(pd.DataFrame(pump_rows), use_container_width=True, hide_index=True)
 else:
     st.info("No eligible futures candidates were returned for this refresh. The scanner will check again; it will not force a trade.")
 
-st.warning("PAPER SIMULATION ONLY. All listed Mudrex USDT futures contracts, including Web3 tokens with an available futures contract, are eligible for dynamic scanning. Up to 20 leading candidates are checked per refresh. Entries require a completed 5-minute candle, 3-bar momentum >= 1.5%, volume >= 2.0x the previous 20-candle average, and RSI 55–80. Exits use simulated stop/target and EMA exit. One simultaneous open position is supported; no real orders are sent. Streamlit Cloud is not an always-on execution service and SQLite may not survive redeploys.")
-st.caption("Universe: all Mudrex-listed USDT futures, including Web3 contracts where listed. BTC/ETH strategy: EMA 9/21 bullish crossover + RSI 50–70. Dynamic coin strategy: volume/momentum/RSI filter. Paper trades are long-only, one open position at a time, and evaluated on completed 5-minute candles; if stop and target are touched in one candle, stop is assumed first.")
+st.warning("PAPER SIMULATION ONLY. All listed Mudrex USDT futures contracts, including Web3 tokens with an available futures contract, are eligible for dynamic scanning. Up to 20 leading candidates are checked per refresh. Entries require a completed 5-minute candle, 3-bar momentum >= 1.5%, volume >= 2.0x the previous 20-candle average, and RSI 55–80. Exits use simulated stop/target and EMA exit. Up to the configured simultaneous position limit is supported; no real orders are sent. Streamlit Cloud is not an always-on execution service and SQLite may not survive redeploys.")
+st.caption("Universe: all Mudrex-listed USDT futures, including Web3 contracts where listed. BTC/ETH strategy: EMA 9/21 bullish crossover + RSI 50–70. Dynamic coin strategy: volume/momentum/RSI filter. Paper trades are long-only, multiple independent open positions, and evaluated on completed 5-minute candles; if stop and target are touched in one candle, stop is assumed first.")
 
 
 # ---------------- Final historical strategy comparison ----------------
