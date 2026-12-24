@@ -27,8 +27,8 @@ DEFAULT_STATE = {
     "error_state": {}, "starting_equity": 8000.0,
 }
 
-st.set_page_config(page_title="Mudrex Turbo Paper Test V10", page_icon="📈", layout="wide")
-st.title("Turbo All-in-One BTC/ETH + New Futures + 1,000-Strategy Test Lab V10")
+st.set_page_config(page_title="Mudrex All-Futures Paper Bot V11", page_icon="📈", layout="wide")
+st.title("Mudrex All-Futures Dynamic Paper Bot V11")
 st.caption("PAPER SIMULATION ONLY • Cached market data • Parallel shortlisted coin scans • Read-only Mudrex futures discovery • New-coin momentum paper simulation • No real orders")
 
 
@@ -363,7 +363,7 @@ with st.sidebar:
     fee_pct = st.number_input("Estimated fee per side (%)", 0.0, 0.5, 0.06, 0.01)
     slippage_pct = st.number_input("Estimated slippage per side (%)", 0.0, 0.5, 0.02, 0.01)
     auto_refresh = st.checkbox("Auto-refresh every 60 seconds", True)
-    st.caption("PAPER ONLY. Maximum 150 entries/day; risk 2% per entry; daily stop 5%. This engine supports ONE open position total, not 10 simultaneous positions.")
+    st.caption("Settings affect future simulated fills. Existing open position keeps its saved stop/target.")
     force_symbol_scan = st.button("Refresh Mudrex futures list now", use_container_width=True)
 
 state["starting_equity"] = float(starting_equity)
@@ -835,7 +835,7 @@ with st.spinner("Checking Mudrex futures list (read-only)…"):
     render_mudrex_scanner(force_scan=force_symbol_scan)
 
 # ---------------- New-contract momentum paper simulation ----------------
-st.subheader("New-contract pump radar · paper-only")
+st.subheader("All Mudrex USDT futures · dynamic momentum radar (paper-only)")
 st.caption("Only contracts present in the Mudrex futures list are considered. 'Newly observed' means added after this scanner's saved baseline, not a verified exchange listing date.")
 scanner_rows, scanner_updated = load_scanner_cache()
 new_symbols = newly_observed_symbols_after_baseline()
@@ -851,8 +851,8 @@ if scanner_rows:
             change_value = float(change) if change is not None else None
         except (TypeError, ValueError):
             change_value = None
-        if symbol in new_symbols or (change_value is not None and change_value >= 5.0):
-            scan_candidates.append((symbol, change_value, item))
+        # Dynamic universe: rank every listed USDT futures contract; no fixed watchlist.
+        scan_candidates.append((symbol, change_value, item))
 
 # Always include an open dynamic position so its simulated stop/target can still be evaluated.
 open_symbol = (state.get("position") or {}).get("symbol")
@@ -864,7 +864,7 @@ if open_symbol and open_symbol not in SYMBOLS and open_symbol.endswith("USDT"):
 # Then prioritize newly observed contracts, followed by API-provided 24h gain.
 scan_candidates.sort(key=lambda x: (0 if x[0] == open_symbol else 1, x[0] not in new_symbols,
                                     -(x[1] if x[1] is not None else -999)))
-scan_candidates = scan_candidates[:8]
+scan_candidates = scan_candidates[:20]
 # Fetch shortlisted symbols concurrently, then update persistent state sequentially.
 # This avoids 8 serial network waits while keeping trade-state mutations deterministic.
 scan_symbols = [item[0] for item in scan_candidates]
