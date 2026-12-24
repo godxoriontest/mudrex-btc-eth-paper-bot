@@ -1,4 +1,5 @@
 import json
+from itertools import product
 import sqlite3
 import time
 from datetime import datetime
@@ -24,8 +25,8 @@ DEFAULT_STATE = {
     "error_state": {}, "starting_equity": 8000.0,
 }
 
-st.set_page_config(page_title="Mudrex Paper Bot V7", page_icon="📈", layout="wide")
-st.title("All-in-One BTC/ETH + New Futures Momentum Paper Bot V7")
+st.set_page_config(page_title="Mudrex Final Paper Test V8", page_icon="📈", layout="wide")
+st.title("All-in-One BTC/ETH + New Futures + 1,000-Strategy Test Lab V8")
 st.caption("PAPER SIMULATION ONLY • Read-only Mudrex futures discovery • New-coin momentum paper simulation • No real orders")
 
 
@@ -444,6 +445,223 @@ def pump_momentum_check(frame):
             "return_3bar_pct": return_3bar_pct, "volume_ratio": volume_ratio}
 
 
+
+# ---------------- 1,000-configuration strategy research lab (PAPER / BACKTEST ONLY) ----------------
+def build_strategy_grid(limit=1000):
+    """Create exactly `limit` deterministic, unique EMA/RSI/stop/RR configurations."""
+    fast_spans = [5, 6, 7, 8, 9]
+    slow_spans = [15, 18, 21, 24, 27, 30]
+    rsi_periods = [7, 10, 14, 21]
+    rsi_floors = [45, 50, 55, 60]
+    rsi_ceilings = [65, 70, 75, 80, 85]
+    stop_pcts = [0.5, 0.75, 1.0, 1.25, 1.5]
+    reward_risks = [1.5, 2.0, 2.5]
+
+    all_configs = []
+    for fast, slow, rsi_period, floor, ceiling, stop_pct, rr in product(
+        fast_spans, slow_spans, rsi_periods, rsi_floors, rsi_ceilings, stop_pcts, reward_risks
+    ):
+        if fast >= slow or floor >= ceiling:
+            continue
+        all_configs.append({
+            "ema_fast": fast, "ema_slow": slow, "rsi_period": rsi_period,
+            "rsi_min": floor, "rsi_max": ceiling,
+            "stop_pct": stop_pct, "reward_risk": rr,
+        })
+    if len(all_configs) < limit:
+        raise RuntimeError(f"Strategy grid only produced {len(all_configs)} unique configurations")
+    if limit == 1:
+        picked = [all_configs[0]]
+    else:
+        # Evenly sample the full parameter space; deterministic across reruns.
+        indices = [round(i * (len(all_configs) - 1) / (limit - 1)) for i in range(limit)]
+        picked = [all_configs[i] for i in indices]
+    # Defensive uniqueness check to avoid accidental duplicate parameter sets.
+    keys = [tuple(sorted(item.items())) for item in picked]
+    if len(set(keys)) != limit:
+        raise RuntimeError("Strategy grid produced duplicate configurations")
+    return [{"config_id": f"A{i+1:04d}", **cfg} for i, cfg in enumerate(picked)]
+
+
+def precompute_strategy_indicators(frame, configs):
+    """Calculate each unique EMA/RSI period once, then reuse arrays for all 1,000 tests."""
+    close = frame["close"]
+    fast_spans = sorted({c["ema_fast"] for c in configs})
+    slow_spans = sorted({c["ema_slow"] for c in configs})
+    rsi_periods = sorted({c["rsi_period"] for c in configs})
+    emas = {p: close.ewm(span=p, adjust=False).mean().tolist() for p in set(fast_spans + slow_spans)}
+    delta = close.diff()
+    rsis = {}
+    for period in rsi_periods:
+        gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+        loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+        rs = gain / loss.replace(0, float("nan"))
+        rsis[period] = (100 - 100 / (1 + rs)).fillna(50).tolist()
+    return emas, rsis
+
+
+def simulate_one_configuration(frame, config, emas, rsis, start_idx, end_idx,
+                               starting_equity, inr_per_usdt, risk_pct,
+                               daily_loss_pct, max_entries_day, fee_pct, slippage_pct):
+    """Long-only, next-bar-open simulation. If stop and target hit in one candle, stop wins."""
+    n = len(frame)
+    end_idx = min(end_idx, n - 1)
+    start_idx = max(start_idx, 1)
+    if end_idx < start_idx:
+        return {"trades": 0, "wins": 0, "win_rate_pct": 0.0, "net_pnl_inr": 0.0,
+                "profit_factor": 0.0, "max_drawdown_pct": 0.0, "score": -1e12}
+
+    fast = emas[config["ema_fast"]]
+    slow = emas[config["ema_slow"]]
+    rsi = rsis[config["rsi_period"]]
+    entry_signal = [False] * n
+    exit_signal = [False] * n
+    for i in range(1, n):
+        up = fast[i-1] <= slow[i-1] and fast[i] > slow[i]
+        down = fast[i-1] >= slow[i-1] and fast[i] < slow[i]
+        entry_signal[i] = up and config["rsi_min"] <= rsi[i] <= config["rsi_max"]
+        exit_signal[i] = down
+
+    opens = frame["open"].tolist()
+    highs = frame["high"].tolist()
+    lows = frame["low"].tolist()
+    closes = frame["close"].tolist()
+    dates = frame["time"].dt.tz_convert(IST).dt.date.tolist()
+
+    equity = float(starting_equity)
+    peak_equity = equity
+    max_dd = 0.0
+    daily_pnl = 0.0
+    entries_today = 0
+    current_day = None
+    position = None
+    trade_pnls = []
+    gross_profit = 0.0
+    gross_loss = 0.0
+
+    def finish_position(raw_exit, reason):
+        nonlocal position, equity, daily_pnl, peak_equity, max_dd, gross_profit, gross_loss
+        if position is None:
+            return
+        fill = float(raw_exit) * (1 - slippage_pct / 100)
+        exit_fee = fill * position["qty"] * fee_pct / 100
+        net_usdt = (fill - position["entry_fill"]) * position["qty"] - position["entry_fee"] - exit_fee
+        net_inr = net_usdt * inr_per_usdt
+        equity += net_inr
+        daily_pnl += net_inr
+        trade_pnls.append(net_inr)
+        if net_inr > 0:
+            gross_profit += net_inr
+        elif net_inr < 0:
+            gross_loss += abs(net_inr)
+        peak_equity = max(peak_equity, equity)
+        if peak_equity > 0:
+            max_dd = max(max_dd, (peak_equity - equity) / peak_equity * 100)
+        position = None
+
+    for i in range(start_idx, end_idx + 1):
+        if current_day != dates[i]:
+            current_day = dates[i]
+            daily_pnl = 0.0
+            entries_today = 0
+
+        exited_this_bar = False
+        if position is not None:
+            if lows[i] <= position["stop"]:
+                finish_position(position["stop"], "STOP")
+                exited_this_bar = True
+            elif highs[i] >= position["target"]:
+                finish_position(position["target"], "TARGET")
+                exited_this_bar = True
+            elif exit_signal[i]:
+                finish_position(closes[i], "EMA_EXIT")
+                exited_this_bar = True
+
+        # A completed signal on bar i-1 is entered at bar i open to avoid look-ahead.
+        if position is None and not exited_this_bar and i > start_idx:
+            daily_limit = starting_equity * daily_loss_pct / 100
+            can_enter = daily_pnl > -daily_limit and entries_today < max_entries_day
+            if can_enter and entry_signal[i - 1]:
+                raw_entry = float(opens[i])
+                entry_fill = raw_entry * (1 + slippage_pct / 100)
+                stop = entry_fill * (1 - config["stop_pct"] / 100)
+                target = entry_fill + (entry_fill - stop) * config["reward_risk"]
+                risk_inr = equity * risk_pct / 100
+                risk_usdt = risk_inr / inr_per_usdt
+                unit_risk = (entry_fill - stop) + (entry_fill + stop) * fee_pct / 100
+                qty = risk_usdt / unit_risk if unit_risk > 0 else 0.0
+                if qty > 0 and all(map(lambda x: x == x and abs(x) != float("inf"), [entry_fill, stop, target, qty])):
+                    entry_fee = entry_fill * qty * fee_pct / 100
+                    position = {"entry_fill": entry_fill, "stop": stop, "target": target,
+                                "qty": qty, "entry_fee": entry_fee}
+                    entries_today += 1
+                    # Simulate stop/target on the entry candle too; stop has priority.
+                    if lows[i] <= stop:
+                        finish_position(stop, "STOP_SAME_BAR")
+                    elif highs[i] >= target:
+                        finish_position(target, "TARGET_SAME_BAR")
+
+    if position is not None:
+        finish_position(closes[end_idx], "END_OF_SEGMENT")
+
+    count = len(trade_pnls)
+    wins = sum(1 for x in trade_pnls if x > 0)
+    net = sum(trade_pnls)
+    pf = gross_profit / gross_loss if gross_loss > 0 else (999.0 if gross_profit > 0 else 0.0)
+    # Penalize tiny samples and drawdown; ranking is in-sample only.
+    score = net - (max_dd * starting_equity * 0.25) - (starting_equity * 0.02 if count < 3 else 0.0)
+    return {"trades": count, "wins": wins, "win_rate_pct": (wins / count * 100 if count else 0.0),
+            "net_pnl_inr": net, "profit_factor": pf, "max_drawdown_pct": max_dd, "score": score}
+
+
+def run_1000_strategy_lab(frames, starting_equity, inr_per_usdt, risk_pct,
+                          daily_loss_pct, max_entries_day, fee_pct, slippage_pct):
+    """Evaluate 1,000 strategies on first 70%, then test top 20 on final 30%."""
+    configs = build_strategy_grid(1000)
+    output = []
+    training_output = []
+    skipped = []
+    for symbol, frame in frames.items():
+        if len(frame) < 240:
+            skipped.append(f"{symbol}: only {len(frame)} candles; at least 240 required")
+            continue
+        split = int(len(frame) * 0.70)
+        if split < 120 or len(frame) - split < 50:
+            skipped.append(f"{symbol}: not enough training/holdout candles")
+            continue
+        emas, rsis = precompute_strategy_indicators(frame, configs)
+        train_rows = []
+        for cfg in configs:
+            metrics = simulate_one_configuration(
+                frame, cfg, emas, rsis, 90, split - 1, starting_equity, inr_per_usdt,
+                risk_pct, daily_loss_pct, max_entries_day, fee_pct, slippage_pct,
+            )
+            train_rows.append({**cfg, "train_trades": metrics["trades"],
+                "train_win_rate_pct": round(metrics["win_rate_pct"], 2),
+                "train_net_pnl_inr": round(metrics["net_pnl_inr"], 2),
+                "train_profit_factor": round(metrics["profit_factor"], 3),
+                "train_max_drawdown_pct": round(metrics["max_drawdown_pct"], 2),
+                "_score": metrics["score"]})
+        train_rows.sort(key=lambda r: r["_score"], reverse=True)
+        for rank, row in enumerate(train_rows, start=1):
+            training_output.append({"symbol": symbol, "train_rank": rank,
+                **{k: v for k, v in row.items() if k != "_score"}})
+        top = train_rows[:20]
+        for row in top:
+            cfg = {k: row[k] for k in ("ema_fast", "ema_slow", "rsi_period", "rsi_min", "rsi_max", "stop_pct", "reward_risk")}
+            test = simulate_one_configuration(
+                frame, cfg, emas, rsis, split, len(frame) - 1, starting_equity, inr_per_usdt,
+                risk_pct, daily_loss_pct, max_entries_day, fee_pct, slippage_pct,
+            )
+            output.append({"symbol": symbol, "config_id": row["config_id"], **cfg,
+                "train_trades": row["train_trades"], "train_net_pnl_inr": row["train_net_pnl_inr"],
+                "test_trades": test["trades"], "test_win_rate_pct": round(test["win_rate_pct"], 2),
+                "test_net_pnl_inr": round(test["net_pnl_inr"], 2),
+                "test_profit_factor": round(test["profit_factor"], 3),
+                "test_max_drawdown_pct": round(test["max_drawdown_pct"], 2)})
+    output.sort(key=lambda r: (r["test_net_pnl_inr"], r["test_profit_factor"]), reverse=True)
+    return output, skipped, training_output
+
 def close_position(price, reason, candle_id):
     pos = state["position"]
     if not pos: return
@@ -648,3 +866,61 @@ else:
 
 st.warning("IMPORTANT: Paper mode only. The new-contract radar can paper-enter only when a completed 5-minute candle has at least +1.5% 3-bar momentum, volume at least 2.0x the preceding 20-candle average, and RSI 55–80. It uses a simulated 1.5% stop, 3.0% target and 0.25% equity risk. No real orders are sent. SQLite on Streamlit Community Cloud is not guaranteed to survive container replacement, rebuilds or redeploys; export CSV backups. Streamlit Cloud is not an always-on execution service.")
 st.caption("BTC/ETH strategy: EMA 9/21 bullish crossover + RSI 50–70. New-contract strategy: volume/momentum/RSI filter. Both are long-only paper simulations on completed 5-minute candles; if stop and target are touched in one candle, stop is assumed first.")
+
+
+# ---------------- Final historical strategy comparison ----------------
+st.divider()
+st.subheader("Final paper validation · 1,000 strategy configurations")
+st.caption("Tests 1,000 unique EMA/RSI/stop/target parameter combinations on BTC and ETH. The top 20 per market are selected using the first 70% of candles, then evaluated on the untouched last 30%. This is research/backtesting only; it does not change the running bot or place orders.")
+if st.button("Run final 1,000-strategy test", type="primary", use_container_width=True):
+    usable_frames = {sym: frame.copy() for sym, frame in market.items() if sym in SYMBOLS and len(frame) >= 240}
+    if not usable_frames:
+        st.error("Not enough completed candles. At least 240 candles per market are required; no test was run.")
+    else:
+        started = time.perf_counter()
+        with st.spinner("Evaluating 1,000 configurations per market with shared indicator calculations..."):
+            try:
+                lab_rows, lab_skipped, lab_training_rows = run_1000_strategy_lab(
+                    usable_frames, float(starting_equity), float(inr_per_usdt), float(risk_pct),
+                    float(daily_loss_pct), int(max_trades_day), float(fee_pct), float(slippage_pct),
+                )
+                elapsed = time.perf_counter() - started
+                st.session_state["v8_strategy_lab"] = {
+                    "rows": lab_rows, "training_rows": lab_training_rows, "skipped": lab_skipped, "elapsed_seconds": elapsed,
+                    "run_utc": datetime.now(ZoneInfo("UTC")).isoformat(),
+                    "tested_symbols": list(usable_frames.keys()),
+                }
+            except Exception as exc:
+                st.error(f"Strategy test failed safely: {type(exc).__name__}: {exc}")
+
+lab = st.session_state.get("v8_strategy_lab")
+if lab:
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Unique configurations per market", "1,000")
+    m2.metric("Markets tested", str(len(lab.get("tested_symbols", []))))
+    m3.metric("Test runtime", f"{lab.get('elapsed_seconds', 0):.2f}s")
+    st.caption(f"Test run UTC: {lab.get('run_utc', 'unknown')} · Top 20 selected on training data, not on holdout results.")
+    if lab.get("skipped"):
+        for msg in lab["skipped"]:
+            st.warning(msg)
+    if lab.get("rows"):
+        lab_df = pd.DataFrame(lab["rows"])
+        st.markdown("**Holdout results · last 30% of candles**")
+        st.dataframe(lab_df, use_container_width=True, hide_index=True)
+        st.download_button("Download final holdout results CSV", lab_df.to_csv(index=False).encode("utf-8"),
+                           "mudrex_1000_strategy_holdout_results.csv", "text/csv")
+        training_df = pd.DataFrame(lab.get("training_rows", []))
+        if not training_df.empty:
+            with st.expander("View all 1,000 in-sample configurations per market"):
+                st.dataframe(training_df, use_container_width=True, hide_index=True)
+                st.download_button("Download all 1,000-per-market training rankings CSV",
+                    training_df.to_csv(index=False).encode("utf-8"),
+                    "mudrex_1000_strategy_training_rankings.csv", "text/csv")
+        positive = int((lab_df["test_net_pnl_inr"] > 0).sum())
+        st.info(f"Among the training-selected configurations shown, {positive} have positive holdout P&L. This is not proof of future profitability; candle history is short and market costs/execution are estimates.")
+    else:
+        st.warning("No market had enough history to run the test. No strategy was selected.")
+else:
+    st.info("The 1,000-configuration test has not been run yet. Click the button once to run the final paper validation.")
+
+st.warning("FINAL TEST SAFETY: V8 remains PAPER ONLY. The 1,000 options are parameter combinations tested against historical 5-minute candles, not 1,000 live bots or orders. No real order placement/cancel/amend API is included. The 5-minute decision interval is unchanged; speeding up the app cannot safely make completed 5-minute candles arrive 50x faster. Backtests can overfit and do not model order-book depth, exact funding, liquidation, outages or actual fills. Do not switch to real funds based only on this test.")
