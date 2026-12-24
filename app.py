@@ -27,8 +27,8 @@ DEFAULT_STATE = {
     "error_state": {}, "starting_equity": 8000.0,
 }
 
-st.set_page_config(page_title="Mudrex All-Futures Paper Bot V11", page_icon="📈", layout="wide")
-st.title("Mudrex All-Futures Dynamic Paper Bot V11")
+st.set_page_config(page_title="Mudrex All-Coins + Web3 Paper Bot V12", page_icon="📈", layout="wide")
+st.title("Mudrex All-Coins + Web3 Fast Paper Bot V12")
 st.caption("PAPER SIMULATION ONLY • Cached market data • Parallel shortlisted coin scans • Read-only Mudrex futures discovery • New-coin momentum paper simulation • No real orders")
 
 
@@ -835,8 +835,8 @@ with st.spinner("Checking Mudrex futures list (read-only)…"):
     render_mudrex_scanner(force_scan=force_symbol_scan)
 
 # ---------------- New-contract momentum paper simulation ----------------
-st.subheader("All Mudrex USDT futures · dynamic momentum radar (paper-only)")
-st.caption("Only contracts present in the Mudrex futures list are considered. 'Newly observed' means added after this scanner's saved baseline, not a verified exchange listing date.")
+st.subheader("ALL COINS + WEB3 · Mudrex USDT futures radar (paper-only)")
+st.caption("Every Mudrex-listed USDT futures contract is eligible, including Web3 tokens when a futures contract exists. The scanner ranks the universe and fetches candles for up to 20 candidates per refresh.")
 scanner_rows, scanner_updated = load_scanner_cache()
 new_symbols = newly_observed_symbols_after_baseline()
 pump_rows = []
@@ -864,7 +864,7 @@ if open_symbol and open_symbol not in SYMBOLS and open_symbol.endswith("USDT"):
 # Then prioritize newly observed contracts, followed by API-provided 24h gain.
 scan_candidates.sort(key=lambda x: (0 if x[0] == open_symbol else 1, x[0] not in new_symbols,
                                     -(x[1] if x[1] is not None else -999)))
-scan_candidates = scan_candidates[:20]
+scan_candidates = scan_candidates[:20]  # bounded candle requests; universe discovery remains all listed contracts
 # Fetch shortlisted symbols concurrently, then update persistent state sequentially.
 # This avoids 8 serial network waits while keeping trade-state mutations deterministic.
 scan_symbols = [item[0] for item in scan_candidates]
@@ -916,10 +916,10 @@ save_state(state)
 if pump_rows:
     st.dataframe(pd.DataFrame(pump_rows), use_container_width=True, hide_index=True)
 else:
-    st.info("No newly observed contracts or assets with +5% 24h change are currently available for the momentum radar. This is not a reason to force a trade.")
+    st.info("No eligible futures candidates were returned for this refresh. The scanner will check again; it will not force a trade.")
 
-st.warning("IMPORTANT: Paper mode only. The new-contract radar can paper-enter only when a completed 5-minute candle has at least +1.5% 3-bar momentum, volume at least 2.0x the preceding 20-candle average, and RSI 55–80. It uses a simulated 1.5% stop, 3.0% target and 0.25% equity risk. No real orders are sent. SQLite on Streamlit Community Cloud is not guaranteed to survive container replacement, rebuilds or redeploys; export CSV backups. Streamlit Cloud is not an always-on execution service.")
-st.caption("BTC/ETH strategy: EMA 9/21 bullish crossover + RSI 50–70. New-contract strategy: volume/momentum/RSI filter. Both are long-only paper simulations on completed 5-minute candles; if stop and target are touched in one candle, stop is assumed first.")
+st.warning("PAPER SIMULATION ONLY. All listed Mudrex USDT futures contracts, including Web3 tokens with an available futures contract, are eligible for dynamic scanning. Up to 20 leading candidates are checked per refresh. Entries require a completed 5-minute candle, 3-bar momentum >= 1.5%, volume >= 2.0x the previous 20-candle average, and RSI 55–80. Exits use simulated stop/target and EMA exit. One simultaneous open position is supported; no real orders are sent. Streamlit Cloud is not an always-on execution service and SQLite may not survive redeploys.")
+st.caption("Universe: all Mudrex-listed USDT futures, including Web3 contracts where listed. BTC/ETH strategy: EMA 9/21 bullish crossover + RSI 50–70. Dynamic coin strategy: volume/momentum/RSI filter. Paper trades are long-only, one open position at a time, and evaluated on completed 5-minute candles; if stop and target are touched in one candle, stop is assumed first.")
 
 
 # ---------------- Final historical strategy comparison ----------------
