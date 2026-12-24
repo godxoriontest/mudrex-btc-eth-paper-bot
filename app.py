@@ -1,47 +1,37 @@
+import json
+from itertools import product
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import numpy as np
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+import streamlit as st
+from streamlit_autorefresh import st_autorefresh
+
+APP_DIR = Path(__file__).resolve().parent
+DB_PATH = APP_DIR / "paper_bot_state.sqlite3"
+BASE = "https://trade.mudrex.com/fapi/v1/price/kline"
+SYMBOLS = {"BTCUSDT": "BTC/USDT", "ETHUSDT": "ETH/USDT"}
+INTERVAL = "5t"
+CANDLE_MINUTES = 5
+IST = ZoneInfo("Asia/Kolkata")
+DEFAULT_STATE = {
+    "position": None, "trades": [], "last_processed": {}, "initialized": False,
+    "day": datetime.now(IST).date().isoformat(), "daily_realized_inr": 0.0,
+    "daily_trade_count": 0, "events": [], "last_decisions": {}, "last_success_utc": None,
+    "error_state": {}, "starting_equity": 8000.0,
+}
+
+st.set_page_config(page_title="Mudrex Turbo Final Paper Test V9", page_icon="📈", layout="wide")
+st.title("Turbo All-in-One BTC/ETH + New Futures + 1,000-Strategy Test Lab V9")
+st.caption("PAPER SIMULATION ONLY • Cached market data • Parallel shortlisted coin scans • Read-only Mudrex futures discovery • New-coin momentum paper simulation • No real orders")
+
+
+def db_connect():
+    con = sqlite3.connect(DB_PATH, timeout=20)
     con.execute("PRAGMA journal_mode=WAL")
-    con.execute("CREATE TABLE IF NOT EXISTS bot_state (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, updated_utc TEXT NOT NULL)")
-    con.execute("CREATE TABLE IF NOT EXISTS scanner_state (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, updated_utc TEXT NOT NULL)")
-    con.execute("CREATE TABLE IF NOT EXISTS seen_assets (symbol TEXT PRIMARY KEY, first_seen_utc TEXT NOT NULL, last_seen_utc TEXT NOT NULL, payload TEXT NOT NULL)")
-    return con
-
-
-def load_state():
-    try:
-        with db_connect() as con:
-            row = con.execute("SELECT payload FROM bot_state WHERE id=1").fetchone()
-        if row:
-            loaded = json.loads(row[0])
-            state = DEFAULT_STATE.copy()
-            state.update(loaded)
-            return state, True, None
-        return DEFAULT_STATE.copy(), False, None
-    except Exception as exc:
-        return DEFAULT_STATE.copy(), False, str(exc)
-
-
-def save_state(state):
-    payload = json.dumps(state, ensure_ascii=False, default=str)
-    with db_connect() as con:
-        con.execute("INSERT INTO bot_state(id,payload,updated_utc) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_utc=excluded.updated_utc",
-                    (payload, datetime.now(ZoneInfo("UTC")).isoformat()))
-
-
-
-# ---------------- Mudrex futures discovery: authenticated GET only ----------------
-MUDREX_ASSETS_URL = "https://trade.mudrex.com/fapi/v1/futures"
-SCANNER_INTERVAL_SECONDS = 600
-SCANNER_PAGE_SIZE = 500  # fetch most contracts in 1-2 requests instead of dozens
-
-
-def get_mudrex_secret():
-    """Read the secret from Streamlit Secrets without ever printing it."""
-    try:
-        value = st.secrets["mudrex"]["api_secret"]
-        return str(value).strip() if value else ""
-    except Exception:
-        return ""
-
-
-def _is_asset_row(item):
-    if not isinstance(item, dict):
-        return False
